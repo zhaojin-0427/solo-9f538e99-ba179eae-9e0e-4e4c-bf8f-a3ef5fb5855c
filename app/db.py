@@ -71,6 +71,35 @@ CREATE TABLE IF NOT EXISTS attempts (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_ref ON attempts(ref);
+
+-- 装套凭条：每次装套 / 换槽发一张新凭条；旧凭条永久保留供查片。
+CREATE TABLE IF NOT EXISTS sleeve_vouchers (
+    id TEXT PRIMARY KEY,
+    roll_id TEXT NOT NULL REFERENCES rolls(id),
+    start_frame INTEGER NOT NULL,
+    end_frame INTEGER NOT NULL,
+    slot TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('load', 'move')),
+    status TEXT NOT NULL CHECK (status IN ('current', 'superseded', 'void')),
+    supersedes TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sleeve_vouchers_roll ON sleeve_vouchers(roll_id);
+
+-- 槽位占用：一条片条最多占一槽，一槽同时只放一条（部分唯一索引兜底）。
+CREATE TABLE IF NOT EXISTS placements (
+    roll_id TEXT NOT NULL REFERENCES rolls(id),
+    start_frame INTEGER NOT NULL,
+    end_frame INTEGER NOT NULL,
+    slot TEXT NOT NULL,
+    voucher_id TEXT NOT NULL REFERENCES sleeve_vouchers(id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'ended')),
+    created_at TEXT NOT NULL,
+    ended_at TEXT,
+    PRIMARY KEY (roll_id, start_frame, end_frame)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_placements_active_slot
+    ON placements(slot) WHERE status = 'active';
 """
 
 
@@ -114,9 +143,18 @@ class Database:
 
     @contextmanager
     def read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Reads run inside one deferred transaction: every statement in the
+        block observes the same committed snapshot (WAL read snapshot), so a
+        voucher lookup and the strip locations it reports can never be torn
+        by a writer committing in between."""
         conn = self._connect()
         try:
+            conn.execute("BEGIN DEFERRED")
             yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
 

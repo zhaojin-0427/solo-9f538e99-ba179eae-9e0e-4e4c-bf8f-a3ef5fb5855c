@@ -43,3 +43,22 @@ class ScanCreate(BaseModel):
         if not (self.start_frame <= self.end_frame):
             raise ValueError("start_frame 不能大于 end_frame")
         return self
+
+
+class SleeveLoadCreate(BaseModel):
+    id: str = Field(..., min_length=1, description="凭条编号；客户端指定，可用于重试")
+    roll_id: str = Field(..., min_length=1)
+    start_frame: int = Field(..., ge=1, le=36, description="片条首格")
+    end_frame: int = Field(..., ge=1, le=36, description="片条末格")
+    slot: str = Field(..., min_length=1, description="槽号；一槽同时只放一条")
+
+    @model_validator(mode="after")
+    def check_range(self) -> SleeveLoadCreate:
+        if not (self.start_frame <= self.end_frame):
+            raise ValueError("start_frame 不能大于 end_frame")
+        return self
+
+
+class SleeveMoveCreate(BaseModel):
+    id: str = Field(..., min_length=1, description="新凭条编号；客户端指定，可用于重试")
+    slot: str = Field(..., min_length=1, description="目标槽号")

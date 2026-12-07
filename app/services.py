@@ -21,6 +21,22 @@ Rules enforced here (all inside one write transaction):
 5. A cut may not split a scan range whose ticket has not been closed yet.
 6. Refusals are audited with their reason; the rejected request's state changes
    are rolled back, so the original records stay intact.
+
+Sleeve storage (装套) rules, also enforced inside one write transaction:
+
+7. A sleeve load accepts only a whole 3--6 frame strip delimited by settled
+   cuts (or roll ends); a pending report cutting into the range pauses the
+   load.  One strip occupies at most one slot, one slot holds at most one
+   strip.  Loading and moving each issue a new voucher.
+8. A slot change needs the strip's current voucher; an expired/voided voucher
+   or an occupied target slot is refused and the strip stays put.
+9. While a pending cut slices into a stored strip the strip is reported as
+   ``pending_check``: loads and moves pause, the slot stays occupied.  A
+   ``untouched`` report restores it; a ``cut`` report frees the slot and
+   voids the voucher (kept for lookups).
+10. Voucher lookups derive current strip locations from the same committed
+    snapshot (one read transaction), so re-shelved slots and restarts do not
+    affect them.
 """
 
 from __future__ import annotations
@@ -32,6 +48,8 @@ from dataclasses import dataclass, field
 
 from .db import dump_gaps, load_gaps, utc_now
 from .domain import (
+    MAX_STRIP_FRAMES,
+    MIN_STRIP_FRAMES,
     DomainError,
     completion_plan,
     crossed_gaps,
@@ -333,6 +351,7 @@ class ArchiveService:
             raise DomainError(400, "回报结果只能是 cut 或 untouched", "invalid_report_outcome")
 
         removed: list[int] = []
+        freed: list[dict] = []
         with self.db.write_transaction() as conn:
             order = conn.execute("SELECT * FROM cut_orders WHERE id = ?", (order_id,)).fetchone()
             if order is None:
@@ -359,6 +378,8 @@ class ArchiveService:
             if outcome == "cut":
                 for gap in gaps:
                     self._set_gap(conn, roll_id, gap, "cut", None)
+                # 报已剪：被剪开的在架片条腾出原槽，其当前凭条作废（仍可查片）。
+                freed = self._free_placements_at_gaps(conn, roll_id, gaps)
                 conn.execute(
                     "UPDATE cut_orders SET status = 'reported_cut', reported_at = ?, report_outcome = 'cut' WHERE id = ?",
                     (utc_now(), order_id),
@@ -380,6 +401,7 @@ class ArchiveService:
             updated = conn.execute("SELECT * FROM cut_orders WHERE id = ?", (order_id,)).fetchone()
             result = self._order_dict(updated)
             result["released_gaps"] = sorted(removed)
+            result["freed_slots"] = freed
         return result
 
     def _order_dict(self, row: sqlite3.Row, idempotent: bool = False) -> dict:
@@ -547,3 +569,386 @@ class ArchiveService:
             "pieces": pieces,
             "future_cut_plan": plan.as_dict() if plan else None,
         }
+
+    # -- 装套：片条、槽位、凭条 -----------------------------------------------
+
+    def _voucher_dict(self, row: sqlite3.Row, idempotent: bool = False) -> dict:
+        return {
+            "id": row["id"],
+            "roll_id": row["roll_id"],
+            "start_frame": row["start_frame"],
+            "end_frame": row["end_frame"],
+            "slot": row["slot"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "supersedes": row["supersedes"],
+            "created_at": row["created_at"],
+            "idempotent_replay": idempotent,
+        }
+
+    def _active_placement(
+        self, conn: sqlite3.Connection, roll_id: str, start_frame: int, end_frame: int
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT * FROM placements
+            WHERE roll_id = ? AND start_frame = ? AND end_frame = ? AND status = 'active'
+            """,
+            (roll_id, start_frame, end_frame),
+        ).fetchone()
+
+    def _slot_holder(self, conn: sqlite3.Connection, slot: str) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM placements WHERE slot = ? AND status = 'active'", (slot,)
+        ).fetchone()
+
+    def _free_placements_at_gaps(
+        self, conn: sqlite3.Connection, roll_id: str, gaps: list[int]
+    ) -> list[dict]:
+        """End every active placement a newly cut gap slices into.
+
+        The strip no longer exists as one piece, so its slot is freed and its
+        current voucher is voided (kept for lookups).  Runs inside the same
+        transaction as the gap settlement.
+        """
+        rows = conn.execute(
+            "SELECT * FROM placements WHERE roll_id = ? AND status = 'active'", (roll_id,)
+        ).fetchall()
+        freed: list[dict] = []
+        now = utc_now()
+        for row in rows:
+            if not any(row["start_frame"] <= gap < row["end_frame"] for gap in gaps):
+                continue
+            conn.execute(
+                """
+                UPDATE placements SET status = 'ended', ended_at = ?
+                WHERE roll_id = ? AND start_frame = ? AND end_frame = ?
+                """,
+                (now, roll_id, row["start_frame"], row["end_frame"]),
+            )
+            conn.execute(
+                "UPDATE sleeve_vouchers SET status = 'void' WHERE id = ?",
+                (row["voucher_id"],),
+            )
+            freed.append(
+                {
+                    "slot": row["slot"],
+                    "start_frame": row["start_frame"],
+                    "end_frame": row["end_frame"],
+                    "voided_voucher_id": row["voucher_id"],
+                }
+            )
+        return freed
+
+    def load_sleeve(self, payload) -> dict:
+        """装套：把按实剪边界划出的 3–6 格整条放入槽位，发新凭条。
+
+        只收整条：起止必须落在实剪剪口或卷端，范围内不得跨过实剪剪口；
+        待回报的剪口切入时暂缓装套；一条最多占一槽，一槽只放一条。
+        """
+        voucher_id = payload.id.strip()
+        if not voucher_id:
+            raise DomainError(400, "凭条编号不能为空", "invalid_voucher_id")
+        slot = payload.slot.strip()
+        if not slot:
+            raise DomainError(400, "槽号不能为空", "invalid_slot")
+
+        with self.db.write_transaction() as conn:
+            roll = self._load_roll(conn, payload.roll_id)
+
+            existing = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (voucher_id,)
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["kind"] == "load"
+                    and existing["roll_id"] == payload.roll_id
+                    and existing["start_frame"] == payload.start_frame
+                    and existing["end_frame"] == payload.end_frame
+                    and existing["slot"] == slot
+                ):
+                    return self._voucher_dict(existing, idempotent=True)
+                raise DomainError(409, f"凭条编号 {voucher_id} 已存在，请换新编号", "voucher_exists")
+
+            if not (1 <= payload.start_frame <= payload.end_frame <= roll.frame_count):
+                raise DomainError(
+                    400,
+                    f"片条范围必须落在 1–{roll.frame_count} 格内",
+                    "strip_range_out_of_roll",
+                )
+            frames = payload.end_frame - payload.start_frame + 1
+            if not (MIN_STRIP_FRAMES <= frames <= MAX_STRIP_FRAMES):
+                raise DomainError(
+                    409,
+                    f"片条须为 3–6 格整条，本次为 {frames} 格，退回",
+                    "strip_length_not_compliant",
+                )
+            cuts = roll.cut_gaps()
+            left_ok = payload.start_frame == 1 or (payload.start_frame - 1) in cuts
+            right_ok = payload.end_frame == roll.frame_count or payload.end_frame in cuts
+            if not (left_ok and right_ok):
+                raise DomainError(
+                    409,
+                    "片条起止必须落在实剪剪口或卷端（待回报的剪口不算实剪边界），退回",
+                    "strip_not_on_cut_boundary",
+                )
+            inside_cuts = crossed_gaps(payload.start_frame, payload.end_frame, cuts)
+            if inside_cuts:
+                raise DomainError(
+                    409,
+                    f"范围跨过实剪剪口 {inside_cuts}，不是一条整条，退回",
+                    "strip_crosses_cut_gap",
+                )
+            inside_pending = crossed_gaps(
+                payload.start_frame, payload.end_frame, roll.unreported_gaps()
+            )
+            if inside_pending:
+                raise DomainError(
+                    409,
+                    f"待回报的剪口 {inside_pending} 切入该片条，暂缓装套，待回报结案后再办",
+                    "strip_pending_check",
+                )
+            if self._active_placement(
+                conn, payload.roll_id, payload.start_frame, payload.end_frame
+            ):
+                raise DomainError(
+                    409,
+                    f"该片条（{payload.start_frame}–{payload.end_frame} 格）已在架，一条最多占一槽",
+                    "strip_already_stored",
+                )
+            holder = self._slot_holder(conn, slot)
+            if holder is not None:
+                raise DomainError(
+                    409,
+                    f"槽 {slot} 已放片条 {holder['roll_id']} "
+                    f"{holder['start_frame']}–{holder['end_frame']} 格，一槽只放一条，退回",
+                    "slot_occupied",
+                )
+
+            now = utc_now()
+            conn.execute(
+                """
+                INSERT INTO sleeve_vouchers
+                    (id, roll_id, start_frame, end_frame, slot, kind, status, supersedes, created_at)
+                VALUES (?, ?, ?, ?, ?, 'load', 'current', NULL, ?)
+                """,
+                (voucher_id, payload.roll_id, payload.start_frame, payload.end_frame, slot, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO placements
+                    (roll_id, start_frame, end_frame, slot, voucher_id, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (payload.roll_id, payload.start_frame, payload.end_frame, slot, voucher_id, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (voucher_id,)
+            ).fetchone()
+            return self._voucher_dict(row)
+
+    def move_strip(self, voucher_id: str, payload) -> dict:
+        """换槽：凭当前凭条换槽，发新凭条；旧凭条作废留档供查片。
+
+        凭条过期（已有更新凭条或已随重剪作废）、目标槽已占、或片条被待回报
+        剪口切入（待核）时退回，原址照旧。
+        """
+        new_voucher_id = payload.id.strip()
+        if not new_voucher_id:
+            raise DomainError(400, "新凭条编号不能为空", "invalid_voucher_id")
+        slot = payload.slot.strip()
+        if not slot:
+            raise DomainError(400, "槽号不能为空", "invalid_slot")
+
+        with self.db.write_transaction() as conn:
+            voucher = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (voucher_id,)
+            ).fetchone()
+            if voucher is None:
+                raise DomainError(404, f"凭条 {voucher_id} 不存在", "voucher_not_found")
+
+            existing_new = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (new_voucher_id,)
+            ).fetchone()
+            if existing_new is not None:
+                if (
+                    existing_new["kind"] == "move"
+                    and existing_new["supersedes"] == voucher_id
+                    and existing_new["slot"] == slot
+                ):
+                    return self._voucher_dict(existing_new, idempotent=True)
+                raise DomainError(
+                    409, f"凭条编号 {new_voucher_id} 已存在，请换新编号", "voucher_exists"
+                )
+
+            if voucher["status"] == "superseded":
+                raise DomainError(
+                    409,
+                    f"凭条 {voucher_id} 已过期（换槽后已发新凭条），退回，原址照旧",
+                    "voucher_expired",
+                )
+            if voucher["status"] == "void":
+                raise DomainError(
+                    409,
+                    f"凭条 {voucher_id} 的片条已按实剪重剪，原槽已腾出，不能换槽；"
+                    "可凭此条查新片条现址",
+                    "voucher_voided",
+                )
+            if slot == voucher["slot"]:
+                raise DomainError(
+                    409, f"片条已在槽 {slot}，换槽须另选槽号", "slot_unchanged"
+                )
+
+            roll = self._load_roll(conn, voucher["roll_id"])
+            inside_pending = crossed_gaps(
+                voucher["start_frame"], voucher["end_frame"], roll.unreported_gaps()
+            )
+            if inside_pending:
+                raise DomainError(
+                    409,
+                    f"待回报的剪口 {inside_pending} 切入该片条，暂缓换槽，原槽继续占用",
+                    "strip_pending_check",
+                )
+            holder = self._slot_holder(conn, slot)
+            if holder is not None:
+                raise DomainError(
+                    409,
+                    f"槽 {slot} 已放片条 {holder['roll_id']} "
+                    f"{holder['start_frame']}–{holder['end_frame']} 格，退回，原址照旧",
+                    "slot_occupied",
+                )
+
+            now = utc_now()
+            conn.execute(
+                "UPDATE sleeve_vouchers SET status = 'superseded' WHERE id = ?", (voucher_id,)
+            )
+            conn.execute(
+                """
+                INSERT INTO sleeve_vouchers
+                    (id, roll_id, start_frame, end_frame, slot, kind, status, supersedes, created_at)
+                VALUES (?, ?, ?, ?, ?, 'move', 'current', ?, ?)
+                """,
+                (
+                    new_voucher_id,
+                    voucher["roll_id"],
+                    voucher["start_frame"],
+                    voucher["end_frame"],
+                    slot,
+                    voucher_id,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE placements SET slot = ?, voucher_id = ?
+                WHERE roll_id = ? AND start_frame = ? AND end_frame = ? AND status = 'active'
+                """,
+                (
+                    slot,
+                    new_voucher_id,
+                    voucher["roll_id"],
+                    voucher["start_frame"],
+                    voucher["end_frame"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (new_voucher_id,)
+            ).fetchone()
+            return self._voucher_dict(row)
+
+    def get_voucher(self, voucher_id: str) -> dict:
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (voucher_id,)
+            ).fetchone()
+        if row is None:
+            raise DomainError(404, f"凭条 {voucher_id} 不存在", "voucher_not_found")
+        return self._voucher_dict(row)
+
+    def find_strips_by_voucher(self, voucher_id: str) -> dict:
+        """凭（旧）凭条查原格号范围内的各片条现址与待归位状态。
+
+        片条按当前实剪剪口重新划分：旧凭条对应的原片条若已被重剪，这里
+        列出它变成的各子条。现址与状态全部取自同一条读事务里的同一份
+        已入账数据，旧槽另装别条或服务重启都不影响查询。
+        """
+        with self.db.read_connection() as conn:
+            voucher = conn.execute(
+                "SELECT * FROM sleeve_vouchers WHERE id = ?", (voucher_id,)
+            ).fetchone()
+            if voucher is None:
+                raise DomainError(404, f"凭条 {voucher_id} 不存在", "voucher_not_found")
+            roll = self._load_roll(conn, voucher["roll_id"])
+            placements = conn.execute(
+                "SELECT * FROM placements WHERE roll_id = ? AND status = 'active'",
+                (voucher["roll_id"],),
+            ).fetchall()
+
+            by_range = {
+                (row["start_frame"], row["end_frame"]): row for row in placements
+            }
+            pending = roll.unreported_gaps()
+            strips: list[dict] = []
+            boundaries = (0, *roll.cut_gaps(), roll.frame_count)
+            for left, right in itertools.pairwise(boundaries):
+                start_frame, end_frame = left + 1, right
+                if end_frame < voucher["start_frame"] or start_frame > voucher["end_frame"]:
+                    continue
+                placement = by_range.get((start_frame, end_frame))
+                blocked = crossed_gaps(start_frame, end_frame, pending)
+                if placement is None:
+                    status = "awaiting_return"
+                elif blocked:
+                    status = "pending_check"
+                else:
+                    status = "stored"
+                strips.append(
+                    {
+                        "start_frame": start_frame,
+                        "end_frame": end_frame,
+                        "frames": end_frame - start_frame + 1,
+                        "status": status,
+                        "slot": placement["slot"] if placement else None,
+                        "current_voucher_id": placement["voucher_id"] if placement else None,
+                        "blocked_by_pending_gaps": blocked,
+                    }
+                )
+            return {
+                "voucher_id": voucher["id"],
+                "roll_id": voucher["roll_id"],
+                "start_frame": voucher["start_frame"],
+                "end_frame": voucher["end_frame"],
+                "voucher_status": voucher["status"],
+                "issued_slot": voucher["slot"],
+                "strips": strips,
+            }
+
+    def list_slots(self) -> dict:
+        """槽位总览：所有在架片条及其待核标记（同一读事务快照）。"""
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM placements WHERE status = 'active' ORDER BY slot"
+            ).fetchall()
+            pending_by_roll: dict[str, list[int]] = {}
+            slots: list[dict] = []
+            for row in rows:
+                roll_id = row["roll_id"]
+                if roll_id not in pending_by_roll:
+                    pending_by_roll[roll_id] = self._load_roll(conn, roll_id).unreported_gaps()
+                blocked = crossed_gaps(
+                    row["start_frame"], row["end_frame"], pending_by_roll[roll_id]
+                )
+                slots.append(
+                    {
+                        "slot": row["slot"],
+                        "roll_id": roll_id,
+                        "start_frame": row["start_frame"],
+                        "end_frame": row["end_frame"],
+                        "frames": row["end_frame"] - row["start_frame"] + 1,
+                        "status": "pending_check" if blocked else "stored",
+                        "current_voucher_id": row["voucher_id"],
+                        "blocked_by_pending_gaps": blocked,
+                        "created_at": row["created_at"],
+                    }
+                )
+        return {"slots": slots}

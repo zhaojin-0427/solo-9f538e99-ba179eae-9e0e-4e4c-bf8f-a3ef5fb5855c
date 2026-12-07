@@ -7,6 +7,15 @@ Open ``/docs`` for the interactive demo.  The demo flow is:
 3. ``POST /cut-orders/{id}/report``     report cut / untouched, settling the gap;
 4. ``POST /rolls/{id}/scans``           register a contiguous scan range;
 5. ``POST /scans/{id}/complete``        finish scanning and close the ticket.
+
+Sleeve storage (装套) flow:
+
+6. ``POST /rolls/{id}/sleeve-loads``        shelve a whole 3--6 frame strip, get a voucher;
+7. ``POST /sleeve-vouchers/{id}/moves``     move the strip to another slot (new voucher);
+8. ``GET  /sleeve-vouchers/{id}/strips``    find the strips of the voucher's original
+                                            frame range — works with old vouchers after
+                                            re-cutting, re-shelving and restarts;
+9. ``GET  /sleeve-slots``                   shelf overview with pending-check marks.
 """
 
 from __future__ import annotations
@@ -22,10 +31,23 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import Database
 from .domain import DomainError
-from .schemas import CutOrderBatchCreate, CutOrderReport, RollCreate, ScanCreate
+from .schemas import (
+    CutOrderBatchCreate,
+    CutOrderReport,
+    RollCreate,
+    ScanCreate,
+    SleeveLoadCreate,
+    SleeveMoveCreate,
+)
 from .services import ArchiveService
 
-_KINDS = (("report", "report"), ("cut-orders", "cut_order"), ("scans", "scan"))
+_KINDS = (
+    ("report", "report"),
+    ("cut-orders", "cut_order"),
+    ("scans", "scan"),
+    ("sleeve-loads", "sleeve_load"),
+    ("moves", "sleeve_move"),
+)
 
 
 def _classify(request: Request) -> tuple[str, str | None]:
@@ -38,6 +60,7 @@ def _classify(request: Request) -> tuple[str, str | None]:
     ref = (
         request.path_params.get("order_id")
         or request.path_params.get("scan_id")
+        or request.path_params.get("voucher_id")
         or request.path_params.get("roll_id")
     )
     return kind, ref
@@ -62,9 +85,10 @@ def create_app(database_path: str | None = None) -> FastAPI:
         title="暗房剪片放行接口",
         description=(
             "把底片卷剪成每段 3–6 格；登记须保持相连的画格扫描范围，扫完销单。"
+            "剪下的整条片条装套入槽、凭条换槽；重剪后凭旧凭条查新片条现址。"
             "并发申请按同一套规则串行裁决，拒绝时返回原因且保留原记录。"
         ),
-        version="1.0.0",
+        version="1.1.0",
     )
     app.state.database = Database(database_path)
     app.state.service = ArchiveService(app.state.database)
@@ -151,6 +175,31 @@ def create_app(database_path: str | None = None) -> FastAPI:
     @app.post("/scans/{scan_id}/complete", tags=["扫描"], summary="扫完销单")
     def complete_scan(scan_id: str, service: Service) -> dict:
         return service.complete_scan(scan_id)
+
+    @app.post("/rolls/{roll_id}/sleeve-loads", status_code=201, tags=["装套"],
+              summary="装套：把按实剪边界划出的 3–6 格整条放入槽位，发新凭条")
+    def load_sleeve(roll_id: str, payload: SleeveLoadCreate, service: Service) -> dict:
+        if payload.roll_id != roll_id:
+            raise DomainError(409, "路径中的底片卷与请求体不一致", "sleeve_roll_mismatch")
+        return service.load_sleeve(payload)
+
+    @app.post("/sleeve-vouchers/{voucher_id}/moves", status_code=201, tags=["装套"],
+              summary="换槽：凭当前凭条换槽，发新凭条；凭条过期或目标槽已占时退回")
+    def move_strip(voucher_id: str, payload: SleeveMoveCreate, service: Service) -> dict:
+        return service.move_strip(voucher_id, payload)
+
+    @app.get("/sleeve-vouchers/{voucher_id}", tags=["装套"], summary="查看凭条")
+    def get_voucher(voucher_id: str, service: Service) -> dict:
+        return service.get_voucher(voucher_id)
+
+    @app.get("/sleeve-vouchers/{voucher_id}/strips", tags=["装套"],
+             summary="凭（旧）凭条查原格号范围内各片条的现址与待归位状态")
+    def find_strips_by_voucher(voucher_id: str, service: Service) -> dict:
+        return service.find_strips_by_voucher(voucher_id)
+
+    @app.get("/sleeve-slots", tags=["装套"], summary="槽位总览：在架片条与待核标记")
+    def list_slots(service: Service) -> dict:
+        return service.list_slots()
 
     return app
 
